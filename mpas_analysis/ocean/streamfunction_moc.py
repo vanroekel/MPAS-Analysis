@@ -15,6 +15,7 @@ import xarray as xr
 import numpy as np
 import netCDF4
 import os
+import matplotlib.pyplot as plt
 from mpas_tools.ocean.moc import add_moc_southern_boundary_transects
 from mpas_tools.io import write_netcdf
 
@@ -27,7 +28,8 @@ from mpas_analysis.shared.io.utility import build_config_full_path, \
 
 from mpas_analysis.shared.io import open_mpas_dataset
 
-from mpas_analysis.shared.timekeeping.utility import days_to_datetime
+from mpas_analysis.shared.timekeeping.utility import days_to_datetime, \
+    date_to_days
 
 from mpas_analysis.shared import AnalysisTask
 
@@ -36,6 +38,20 @@ from mpas_analysis.shared.climatology.climatology import \
     get_climatology_op_directory
 
 from mpas_analysis.shared.regions import ComputeRegionMasksSubtask
+from mpas_analysis.ocean.moc_observations import \
+    load_moc_observation_from_amocatlas
+
+
+FIXED_MOC_LATITUDE_SERIES = [
+    ('mocAtlantic16', 16.0,
+     'Max MOC Atlantic streamfunction nearest to MOVE array latitude (16N)'),
+    ('mocAtlantic26', 26.5,
+     'Max MOC Atlantic streamfunction nearest to RAPID array latitude (26.5N)'),
+    ('mocAtlantic59', 59.0,
+     'Max MOC Atlantic streamfunction nearest to OSNAP array latitude (59N)'),
+    ('mocAtlantic34S', -34.5,
+     'Max MOC Atlantic streamfunction nearest to SAMBA array latitude (34.5S)')
+]
 
 
 class StreamfunctionMOC(AnalysisTask):
@@ -996,8 +1012,9 @@ class ComputeMOCTimeSeriesSubtask(AnalysisTask):
                              'mocStreamfunctionOutput streams')
 
         binBoundaryMocStreamfunction = np.rad2deg(binBoundaryMocStreamfunction)
-        dLat = binBoundaryMocStreamfunction - 26.5
-        indlat26 = np.where(np.abs(dLat) == np.amin(np.abs(dLat)))
+        fixedLatIndices = _build_fixed_moc_latitude_indices(
+            binBoundaryMocStreamfunction)
+        indlat26 = fixedLatIndices['mocAtlantic26']
 
         inputFiles = sorted(self.historyStreams.readpath(
             streamName, startDate=self.startDate,
@@ -1020,8 +1037,7 @@ class ComputeMOCTimeSeriesSubtask(AnalysisTask):
             with open_mpas_dataset(fileName=outputFileName,
                                    calendar=self.calendar,
                                    timeVariableNames=None,
-                                   variableList=['mocAtlantic26',
-                                                 'mocAtlantic'],
+                                   variableList=None,
                                    startDate=self.startDate,
                                    endDate=self.endDate) as dsMOCIn:
 
@@ -1048,52 +1064,60 @@ class ComputeMOCTimeSeriesSubtask(AnalysisTask):
 
                         outIndex += 1
 
-                if np.all(computed):
+                if np.all(computed) and _has_fixed_moc_series(dsMOCIn):
                     # no need to waste time writing out the data set again
                     return dsMOCIn
 
-        for timeIndex, fileName in enumerate(inputFiles):
-            dsLocal = open_mpas_dataset(
-                fileName=fileName,
-                calendar=self.calendar,
-                variableList=self.variableList,
-                startDate=self.startDate,
-                endDate=self.endDate)
-            dsLocal = dsLocal.isel(Time=0)
-            time = dsLocal.Time.values
-            times[timeIndex] = time
-            date = days_to_datetime(time, calendar=self.calendar)
+        allComputed = np.all(computed)
+        if allComputed:
+            self.logger.info('   Existing MOC file has all months but is '
+                             'missing one or more fixed-latitude series; '
+                             'rewriting with additional diagnostics.')
 
-            self.logger.info('     date: {:04d}-{:02d}'.format(date.year,
-                                                               date.month))
-            computedIndex = 12 * (date.year - self.startYear) + date.month - 1
-            if computed[computedIndex]:
-                continue
+        if not allComputed:
+            for timeIndex, fileName in enumerate(inputFiles):
+                dsLocal = open_mpas_dataset(
+                    fileName=fileName,
+                    calendar=self.calendar,
+                    variableList=self.variableList,
+                    startDate=self.startDate,
+                    endDate=self.endDate)
+                dsLocal = dsLocal.isel(Time=0)
+                time = dsLocal.Time.values
+                times[timeIndex] = time
+                date = days_to_datetime(time, calendar=self.calendar)
 
-            # hard-wire region=0 (Atlantic) for now
-            indRegion = 0
-            mocVar = dsLocal.timeMonthly_avg_mocStreamvalLatAndDepthRegion
-            mocTop = mocVar[indRegion, :, :].values
-            mocRegion[computedIndex] = np.amax(mocTop[:, indlat26])
+                self.logger.info('     date: {:04d}-{:02d}'.format(date.year,
+                                                                   date.month))
+                computedIndex = 12 * (date.year - self.startYear) + date.month - 1
+                if computed[computedIndex]:
+                    continue
 
-            if moc is None:
-                sizes = dsLocal.sizes
-                moc = np.zeros((len(inputFiles), sizes['nVertLevels']+1,
-                                len(binBoundaryMocStreamfunction)))
+                # hard-wire region=0 (Atlantic) for now
+                indRegion = 0
+                mocVar = dsLocal.timeMonthly_avg_mocStreamvalLatAndDepthRegion
+                mocTop = mocVar[indRegion, :, :].values
+                mocRegion[computedIndex] = np.amax(mocTop[:, indlat26])
 
-                meshFilename = self.get_mesh_filename()
+                if moc is None:
+                    sizes = dsLocal.sizes
+                    moc = np.zeros((len(inputFiles), sizes['nVertLevels']+1,
+                                    len(binBoundaryMocStreamfunction)))
 
-                with xr.open_dataset(meshFilename) as dsMesh:
-                    refBottomDepth = dsMesh.refBottomDepth.values
-                nVertLevels = len(refBottomDepth)
-                refTopDepth = np.zeros(nVertLevels + 1)
-                refTopDepth[1:nVertLevels + 1] = refBottomDepth[0:nVertLevels]
+                    meshFilename = self.get_mesh_filename()
 
-            moc[computedIndex, 0:-1, :] = mocTop
+                    with xr.open_dataset(meshFilename) as dsMesh:
+                        refBottomDepth = dsMesh.refBottomDepth.values
+                    nVertLevels = len(refBottomDepth)
+                    refTopDepth = np.zeros(nVertLevels + 1)
+                    refTopDepth[1:nVertLevels + 1] = refBottomDepth[0:nVertLevels]
 
+                moc[computedIndex, 0:-1, :] = mocTop
 
-        description = 'Max MOC Atlantic streamfunction nearest to RAPID ' \
-            'Array latitude (26.5N)'
+        fixedSeries = _compute_fixed_moc_series(
+            moc, binBoundaryMocStreamfunction, fixedLatIndices)
+        mocRegion = fixedSeries['mocAtlantic26']
+
 
         descriptionAtl = 'Atlantic MOC streamfunction'
 
@@ -1121,16 +1145,20 @@ class ComputeMOCTimeSeriesSubtask(AnalysisTask):
                     'data': refTopDepth,
                     'attrs': {'units': 'meters'}}},
             'data_vars': {
-                'mocAtlantic26': {
-                    'dims': ('Time',),
-                    'data': mocRegion,
-                    'attrs': {'units': 'Sv (10^6 m^3/s)',
-                              'description': description}},
                 'mocAtlantic': {
                     'dims': ('Time', 'depth', 'lat'),
                     'data': moc,
                     'attrs': {'units': 'Sv (10^6 m^3/s)',
                               'description': descriptionAtl}}}}
+        for varName, _, description in FIXED_MOC_LATITUDE_SERIES:
+            dictionary['data_vars'][varName] = {
+                'dims': ('Time',),
+                'data': fixedSeries[varName],
+                'attrs': {
+                    'units': 'Sv (10^6 m^3/s)',
+                    'description': description
+                }
+            }
         dsMOCTimeSeries = xr.Dataset.from_dict(dictionary)
         write_netcdf(dsMOCTimeSeries, outputFileName)
 
@@ -1174,8 +1202,8 @@ class ComputeMOCTimeSeriesSubtask(AnalysisTask):
                             np.amax(latBins) + latBinSize,
                             latBinSize)
         latAtlantic = latBins
-        dLat = latAtlantic - 26.5
-        indlat26 = np.where(np.abs(dLat) == np.amin(np.abs(dLat)))
+        fixedLatIndices = _build_fixed_moc_latitude_indices(latAtlantic)
+        indlat26 = fixedLatIndices['mocAtlantic26']
 
         maxEdgesInTransect = dictRegion['maxEdgesInTransect']
         transectEdgeGlobalIDs = dictRegion['transectEdgeGlobalIDs']
@@ -1202,8 +1230,7 @@ class ComputeMOCTimeSeriesSubtask(AnalysisTask):
             with open_mpas_dataset(fileName=outputFileName,
                                    calendar=self.calendar,
                                    timeVariableNames=None,
-                                   variableList=['mocAtlantic26',
-                                                 'mocAtlantic'],
+                                   variableList=None,
                                    startDate=self.startDate,
                                    endDate=self.endDate) as dsMOCIn:
 
@@ -1223,71 +1250,79 @@ class ComputeMOCTimeSeriesSubtask(AnalysisTask):
                     times[outIndex] = dsMOCIn.Time[inIndex]
                     computed[outIndex] = True
 
-                if np.all(computed):
+                if np.all(computed) and _has_fixed_moc_series(dsMOCIn):
                     # no need to waste time writing out the data set again
                     return dsMOCIn
 
-        for timeIndex, fileName in enumerate(inputFiles):
-            if computed[timeIndex]:
-                continue
+        allComputed = np.all(computed)
+        if allComputed:
+            self.logger.info('   Existing MOC file has all months but is '
+                             'missing one or more fixed-latitude series; '
+                             'rewriting with additional diagnostics.')
 
-            dsLocal = open_mpas_dataset(
-                fileName=fileName,
-                calendar=self.calendar,
-                variableList=self.variableList,
-                startDate=self.startDate,
-                endDate=self.endDate)
-            dsLocal = dsLocal.isel(Time=0)
-            time = dsLocal.Time.values
-            times[timeIndex] = time
-            date = days_to_datetime(time, calendar=self.calendar)
+        if not allComputed:
+            for timeIndex, fileName in enumerate(inputFiles):
+                if computed[timeIndex]:
+                    continue
 
-            self.logger.info('     date: {:04d}-{:02d}'.format(date.year,
-                                                               date.month))
+                dsLocal = open_mpas_dataset(
+                    fileName=fileName,
+                    calendar=self.calendar,
+                    variableList=self.variableList,
+                    startDate=self.startDate,
+                    endDate=self.endDate)
+                dsLocal = dsLocal.isel(Time=0)
+                time = dsLocal.Time.values
+                times[timeIndex] = time
+                date = days_to_datetime(time, calendar=self.calendar)
 
-            # rename some variables for convenience
-            dsLocal = dsLocal.rename(
-                {'timeMonthly_avg_normalVelocity': 'avgNormalVelocity',
-                 'timeMonthly_avg_vertVelocityTop': 'avgVertVelocityTop',
-                 'timeMonthly_avg_layerThickness': 'layerThickness'})
+                self.logger.info('     date: {:04d}-{:02d}'.format(date.year,
+                                                                   date.month))
 
-            if self.includeBolus:
-                dsLocal['avgNormalVelocity'] = \
-                    dsLocal['avgNormalVelocity'] + \
-                    dsLocal['timeMonthly_avg_normalGMBolusVelocity']
+                # rename some variables for convenience
+                dsLocal = dsLocal.rename(
+                    {'timeMonthly_avg_normalVelocity': 'avgNormalVelocity',
+                     'timeMonthly_avg_vertVelocityTop': 'avgVertVelocityTop',
+                     'timeMonthly_avg_layerThickness': 'layerThickness'})
 
-                dsLocal['avgVertVelocityTop'] = \
-                    dsLocal['avgVertVelocityTop'] + \
-                    dsLocal['timeMonthly_avg_vertGMBolusVelocityTop']
+                if self.includeBolus:
+                    dsLocal['avgNormalVelocity'] = \
+                        dsLocal['avgNormalVelocity'] + \
+                        dsLocal['timeMonthly_avg_normalGMBolusVelocity']
 
-            if self.includeSubmesoscale:
-                dsLocal['avgNormalVelocity'] = \
-                    dsLocal['avgNormalVelocity'] + \
-                    dsLocal['timeMonthly_avg_normalMLEvelocity']
+                    dsLocal['avgVertVelocityTop'] = \
+                        dsLocal['avgVertVelocityTop'] + \
+                        dsLocal['timeMonthly_avg_vertGMBolusVelocityTop']
 
-                dsLocal['avgVertVelocityTop'] = \
-                    dsLocal['avgVertVelocityTop'] + \
-                    dsLocal['timeMonthly_avg_vertMLEBolusVelocityTop']
+                if self.includeSubmesoscale:
+                    dsLocal['avgNormalVelocity'] = \
+                        dsLocal['avgNormalVelocity'] + \
+                        dsLocal['timeMonthly_avg_normalMLEvelocity']
 
-            horizontalVel = dsLocal.avgNormalVelocity.values
-            verticalVel = dsLocal.avgVertVelocityTop.values
-            velArea = verticalVel * areaCell[:, np.newaxis]
-            layerThickness = dsLocal.layerThickness.values
+                    dsLocal['avgVertVelocityTop'] = \
+                        dsLocal['avgVertVelocityTop'] + \
+                        dsLocal['timeMonthly_avg_vertMLEBolusVelocityTop']
 
-            transportZ = _compute_transport(maxEdgesInTransect,
-                                            transectEdgeGlobalIDs,
-                                            transectEdgeMaskSigns,
-                                            nVertLevels, dvEdge,
-                                            horizontalVel,
-                                            layerThickness,
-                                            cellsOnEdge)
-            mocTop = _compute_moc(latAtlantic, nVertLevels, latCell,
-                                  regionCellMask, transportZ, velArea)
-            moc[timeIndex, :, :] = mocTop
-            mocRegion[timeIndex] = np.amax(mocTop[:, indlat26])
+                horizontalVel = dsLocal.avgNormalVelocity.values
+                verticalVel = dsLocal.avgVertVelocityTop.values
+                velArea = verticalVel * areaCell[:, np.newaxis]
+                layerThickness = dsLocal.layerThickness.values
 
-        description = 'Max MOC Atlantic streamfunction nearest to RAPID ' \
-            'Array latitude (26.5N)'
+                transportZ = _compute_transport(maxEdgesInTransect,
+                                                transectEdgeGlobalIDs,
+                                                transectEdgeMaskSigns,
+                                                nVertLevels, dvEdge,
+                                                horizontalVel,
+                                                layerThickness,
+                                                cellsOnEdge)
+                mocTop = _compute_moc(latAtlantic, nVertLevels, latCell,
+                                      regionCellMask, transportZ, velArea)
+                moc[timeIndex, :, :] = mocTop
+                mocRegion[timeIndex] = np.amax(mocTop[:, indlat26])
+
+        fixedSeries = _compute_fixed_moc_series(moc, latAtlantic,
+                                                fixedLatIndices)
+        mocRegion = fixedSeries['mocAtlantic26']
 
         descriptionAtl = 'Atlantic MOC streamfunction'
 
@@ -1315,16 +1350,20 @@ class ComputeMOCTimeSeriesSubtask(AnalysisTask):
                     'data': refTopDepth,
                     'attrs': {'units': 'meters'}}},
             'data_vars': {
-                'mocAtlantic26': {
-                    'dims': ('Time',),
-                    'data': mocRegion,
-                    'attrs': {'units': 'Sv (10^6 m^3/s)',
-                              'description': description}},
                 'mocAtlantic': {
                     'dims': ('Time', 'depth', 'lat'),
                     'data': moc,
                     'attrs': {'units': 'Sv (10^6 m^3/s)',
                               'description': descriptionAtl}}}}
+        for varName, _, description in FIXED_MOC_LATITUDE_SERIES:
+            dictionary['data_vars'][varName] = {
+                'dims': ('Time',),
+                'data': fixedSeries[varName],
+                'attrs': {
+                    'units': 'Sv (10^6 m^3/s)',
+                    'description': description
+                }
+            }
         dsMOCTimeSeries = xr.Dataset.from_dict(dictionary)
         write_netcdf(dsMOCTimeSeries, outputFileName)
 
@@ -1462,12 +1501,64 @@ class PlotMOCTimeSeriesSubtask(AnalysisTask):
 
         self.sectionName = 'streamfunctionMOC'
 
+        self.comparisonLatitudes = config.getexpression(
+            self.sectionName, 'comparisonLatitudes')
+        self.latitudeExtractionMethod = config.get(
+            self.sectionName, 'latitudeExtractionMethod')
+        self.compareWithObservations = config.getboolean(
+            self.sectionName, 'compareWithObservations')
+        self.observationTimePeriodMode = config.get(
+            self.sectionName, 'observationTimePeriodMode')
+
+        if config.has_option(self.sectionName, 'plotDepthProfileStats'):
+            self.plotDepthProfileStats = config.getboolean(
+                self.sectionName, 'plotDepthProfileStats')
+        else:
+            self.plotDepthProfileStats = True
+
+        if config.has_option(self.sectionName, 'plotDepthHovmoller'):
+            self.plotDepthHovmoller = config.getboolean(
+                self.sectionName, 'plotDepthHovmoller')
+        else:
+            self.plotDepthHovmoller = False
+
+        if config.has_option(self.sectionName,
+                             'profileStatsMovingAveragePoints'):
+            self.profileStatsMovingAveragePoints = config.getint(
+                self.sectionName, 'profileStatsMovingAveragePoints')
+        else:
+            self.profileStatsMovingAveragePoints = 1
+
+        if config.has_option(self.sectionName,
+                             'profileHovmollerMovingAveragePoints'):
+            self.profileHovmollerMovingAveragePoints = config.getint(
+                self.sectionName, 'profileHovmollerMovingAveragePoints')
+        else:
+            self.profileHovmollerMovingAveragePoints = 1
+
+        if config.has_option(self.sectionName, 'profileHovmollerColormap'):
+            self.profileHovmollerColormap = config.get(
+                self.sectionName, 'profileHovmollerColormap')
+        else:
+            self.profileHovmollerColormap = 'RdYlBu_r'
+
+        if config.has_option(self.sectionName, 'profileHovmollerColorLimits'):
+            self.profileHovmollerColorLimits = config.getexpression(
+                self.sectionName, 'profileHovmollerColorLimits')
+        else:
+            self.profileHovmollerColorLimits = None
+
         mainRunName = config.get('runs', 'mainRunName')
 
-        filePrefix = 'mocTimeseries_{}'.format(mainRunName)
-        self.xmlFileNames = ['{}/{}.xml'.format(self.plotsDirectory,
-                                                filePrefix)]
-        self.filePrefix = filePrefix
+        baseFilePrefix = 'mocTimeseries_{}'.format(mainRunName)
+        self.filePrefixes = []
+        self.xmlFileNames = []
+        for latitude in self.comparisonLatitudes:
+            filePrefix = '{}_{}'.format(baseFilePrefix,
+                                        _latitude_to_tag(latitude))
+            self.filePrefixes.append(filePrefix)
+            self.xmlFileNames.append('{}/{}.xml'.format(
+                self.plotsDirectory, filePrefix))
 
     def run_task(self):
         """
@@ -1491,14 +1582,10 @@ class PlotMOCTimeSeriesSubtask(AnalysisTask):
                                             'movingAveragePoints')
 
         # Plot time series
-        self.logger.info('   Plot time series of max Atlantic MOC at 26.5N...')
+        self.logger.info('   Plot time series of max Atlantic MOC at '
+                 'comparison latitudes...')
         xLabel = 'Time [years]'
         yLabel = '[Sv]'
-        title = '{}\n{}'.format(r'Max Atlantic MOC at $26.5\degree$N',
-                                mainRunName)
-        filePrefix = self.filePrefix
-
-        outFileName = '{}/{}.png'.format(self.plotsDirectory, filePrefix)
 
         if config.has_option(self.taskName, 'firstYearXTicks'):
             firstYearXTicks = config.getint(self.taskName,
@@ -1512,44 +1599,317 @@ class PlotMOCTimeSeriesSubtask(AnalysisTask):
         else:
             yearStrideXTicks = None
 
-        fields = [dsMOCTimeSeries.mocAtlantic26]
-        lineColors = [config.get('timeSeries', 'mainColor')]
-
-        lineWidths = [2]
-        legendText = [mainRunName]
-
+        modelDecimalYears = _model_decimal_years(dsMOCTimeSeries)
+        dsRefMOC = None
         if self.controlConfig is not None:
-
             dsRefMOC = self._load_moc(self.controlConfig)
-            fields.append(dsRefMOC.mocAtlantic26)
-            lineColors.append(config.get('timeSeries', 'controlColor'))
+
+        for index, latitude in enumerate(self.comparisonLatitudes):
+            fields = []
+            lineColors = []
+            lineWidths = []
+            lineStyles = []
+            legendText = []
+
+            source = _get_obs_source_for_latitude(latitude)
+
+            modelSeries, actualLat = _extract_moc_at_latitude(
+                dsMOCTimeSeries, latitude,
+                method=self.latitudeExtractionMethod)
+
+            title = '{}\n{}'.format(
+                'Max Atlantic MOC near {}'.format(
+                    _format_latitude_label(actualLat)),
+                mainRunName)
+            filePrefix = self.filePrefixes[index]
+            outFileName = '{}/{}.png'.format(self.plotsDirectory, filePrefix)
+
+            fields.append(modelSeries)
+            lineColors.append(config.get('timeSeries', 'mainColor'))
             lineWidths.append(2)
-            controlRunName = self.controlConfig.get('runs', 'mainRunName')
-            legendText.append(controlRunName)
+            lineStyles.append('-')
+            legendText.append(
+                '{} {}'.format(mainRunName,
+                               _format_latitude_label(actualLat)))
 
-        timeseries_analysis_plot(config, fields, calendar=self.calendar,
-                                 title=title, xlabel=xLabel, ylabel=yLabel,
-                                 movingAveragePoints=movingAveragePoints,
-                                 lineColors=lineColors, lineWidths=lineWidths,
-                                 legendText=legendText,
-                                 firstYearXTicks=firstYearXTicks,
-                                 yearStrideXTicks=yearStrideXTicks,
-                                 maxTitleLength=90)
+            if self.compareWithObservations and source is not None:
+                obs = load_moc_observation_from_amocatlas(source, self.logger)
+                if obs is not None:
+                    obsTime = np.array(obs['time'])
+                    obsTransport = np.array(obs['transport'])
 
-        savefig(outFileName, config)
+                    start = np.nanmin(modelDecimalYears)
+                    end = np.nanmax(modelDecimalYears)
 
-        caption = u'Time Series of maximum Meridional Overturning ' \
-                  u'Circulation at 26.5°N'
+                    if self.observationTimePeriodMode == 'pin_to_model_end':
+                        obsTime = _shift_time_to_model_end(modelDecimalYears,
+                                                           obsTime)
+                        # Keep shifted observations within model years so date
+                        # conversion and axis formatting remain in valid range.
+                        inRange = np.logical_and(obsTime >= start,
+                                                 obsTime <= end)
+                        obsTime = obsTime[inRange]
+                        obsTransport = obsTransport[inRange]
+                    elif self.observationTimePeriodMode == 'overlap':
+                        inRange = np.logical_and(obsTime >= start,
+                                                 obsTime <= end)
+                        obsTime = obsTime[inRange]
+                        obsTransport = obsTransport[inRange]
+
+                    if len(obsTime) > 0:
+                        obsDays = _decimal_year_to_days(obsTime, self.calendar)
+
+                        # Guard: non-positive day values map to year <= 0 and
+                        # crash the axis formatter. Warn and remove.
+                        validDaysMask = obsDays > 0
+                        if not np.all(validDaysMask):
+                            self.logger.warning(
+                                '  Removing %d obs entries with non-positive '
+                                'day values for source %s',
+                                np.count_nonzero(~validDaysMask), source)
+                            obsDays = obsDays[validDaysMask]
+                            obsTransport = obsTransport[validDaysMask]
+
+                        if len(obsDays) > 0:
+                            obsSeries = xr.DataArray(
+                                obsTransport,
+                                coords={'Time': obsDays},
+                                dims=('Time',))
+
+                            fields.append(obsSeries)
+                            lineColors.append(config.get('timeSeries',
+                                                         'obsColor1'))
+                            lineWidths.append(1.5)
+                            lineStyles.append('--')
+                            legendText.append('{} {}'.format(
+                                obs['label'],
+                                _format_latitude_label(actualLat)))
+
+            if dsRefMOC is not None:
+                refSeries, refLat = _extract_moc_at_latitude(
+                    dsRefMOC, latitude,
+                    method=self.latitudeExtractionMethod)
+                fields.append(refSeries)
+                lineColors.append(config.get('timeSeries', 'controlColor'))
+                lineWidths.append(2)
+                lineStyles.append('-')
+                controlRunName = self.controlConfig.get('runs', 'mainRunName')
+                legendText.append('{} {}'.format(
+                    controlRunName, _format_latitude_label(refLat)))
+
+            timeseries_analysis_plot(
+                config, fields, calendar=self.calendar,
+                title=title, xlabel=xLabel, ylabel=yLabel,
+                movingAveragePoints=movingAveragePoints,
+                lineColors=lineColors,
+                lineStyles=lineStyles,
+                lineWidths=lineWidths,
+                legendText=legendText,
+                firstYearXTicks=firstYearXTicks,
+                yearStrideXTicks=yearStrideXTicks,
+                maxTitleLength=90)
+
+            savefig(outFileName, config)
+
+            caption = 'Time series of maximum Atlantic Meridional ' \
+                'Overturning Circulation near {}'.format(
+                    _format_latitude_label(actualLat))
+            write_image_xml(
+                config=config,
+                filePrefix=filePrefix,
+                componentName='Ocean',
+                componentSubdirectory='ocean',
+                galleryGroup='Meridional Overturning Streamfunction',
+                groupLink='moc',
+                thumbnailDescription='Time Series {}'.format(
+                    _format_latitude_label(actualLat)),
+                imageDescription=caption,
+                imageCaption=caption)
+
+            if source is not None and self.plotDepthProfileStats:
+                self._plot_depth_profile_stats(
+                    dsMOCTimeSeries=dsMOCTimeSeries,
+                    dsRefMOC=dsRefMOC,
+                    latitude=latitude,
+                    actualLat=actualLat,
+                    source=source,
+                    filePrefix=filePrefix)
+
+            if source is not None and self.plotDepthHovmoller:
+                self._plot_depth_hovmoller(
+                    dsMOCTimeSeries=dsMOCTimeSeries,
+                    latitude=latitude,
+                    actualLat=actualLat,
+                    source=source,
+                    filePrefix=filePrefix)
+
+    def _plot_depth_profile_stats(self, dsMOCTimeSeries, dsRefMOC, latitude,
+                                  actualLat, source, filePrefix):
+        section, _ = _extract_moc_section_at_latitude(
+            dsMOCTimeSeries, latitude, method=self.latitudeExtractionMethod)
+
+        if self.profileStatsMovingAveragePoints > 1:
+            section = section.rolling(
+                Time=self.profileStatsMovingAveragePoints,
+                center=True).mean()
+
+        meanProfile = section.mean(dim='Time', skipna=True)
+        stdProfile = section.std(dim='Time', skipna=True)
+        depth = section.depth.values
+
+        mainRunName = self.config.get('runs', 'mainRunName')
+        fig = plt.figure(
+            figsize=(8, 6), dpi=self.config.getint('plot', 'dpi'))
+        ax = fig.add_subplot(111)
+
+        valid = np.logical_and(np.isfinite(depth), np.isfinite(meanProfile))
+        if np.any(valid):
+            meanValues = meanProfile.values[valid]
+            stdValues = stdProfile.values[valid]
+            depthValues = depth[valid]
+
+            mainColor = self.config.get('timeSeries', 'mainColor')
+            ax.plot(meanValues, depthValues, color=mainColor, linewidth=2,
+                    label='{} mean'.format(mainRunName))
+
+            validStd = np.isfinite(stdValues)
+            if np.any(validStd):
+                ax.fill_betweenx(
+                    depthValues[validStd],
+                    meanValues[validStd] - stdValues[validStd],
+                    meanValues[validStd] + stdValues[validStd],
+                    color=mainColor, alpha=0.2,
+                    label='{} +/-1 std'.format(mainRunName))
+
+        if dsRefMOC is not None:
+            refSection, _ = _extract_moc_section_at_latitude(
+                dsRefMOC, latitude, method=self.latitudeExtractionMethod)
+            if self.profileStatsMovingAveragePoints > 1:
+                refSection = refSection.rolling(
+                    Time=self.profileStatsMovingAveragePoints,
+                    center=True).mean()
+
+            refMean = refSection.mean(dim='Time', skipna=True)
+            refStd = refSection.std(dim='Time', skipna=True)
+            refDepth = refSection.depth.values
+            validRef = np.logical_and(np.isfinite(refDepth),
+                                      np.isfinite(refMean))
+            if np.any(validRef):
+                refMeanValues = refMean.values[validRef]
+                refStdValues = refStd.values[validRef]
+                refDepthValues = refDepth[validRef]
+
+                controlColor = self.config.get('timeSeries', 'controlColor')
+                controlRunName = self.controlConfig.get('runs', 'mainRunName')
+                ax.plot(refMeanValues, refDepthValues, color=controlColor,
+                        linewidth=2, label='{} mean'.format(controlRunName))
+
+                validRefStd = np.isfinite(refStdValues)
+                if np.any(validRefStd):
+                    ax.fill_betweenx(
+                        refDepthValues[validRefStd],
+                        refMeanValues[validRefStd] - refStdValues[validRefStd],
+                        refMeanValues[validRefStd] + refStdValues[validRefStd],
+                        color=controlColor, alpha=0.15,
+                        label='{} +/-1 std'.format(controlRunName))
+
+        ax.axvline(0.0, color='k', linewidth=1)
+        ax.grid(True, alpha=0.3)
+        ax.invert_yaxis()
+        ax.set_xlabel('MOC [Sv]')
+        ax.set_ylabel('Depth [m]')
+        ax.set_title(
+            'Atlantic MOC depth profile near {}\n{}'.format(
+                _format_latitude_label(actualLat), mainRunName))
+        ax.legend(loc='best')
+
+        plotFilePrefix = '{}_depthProfileStats'.format(filePrefix)
+        outFileName = '{}/{}.png'.format(self.plotsDirectory, plotFilePrefix)
+        savefig(outFileName, self.config)
+
+        sourceLabel = _format_obs_source_label(source)
+        caption = ('Mean Atlantic MOC depth profile with +/-1 std envelope near {} '
+                   '({})'.format(_format_latitude_label(actualLat),
+                                sourceLabel))
         write_image_xml(
-            config=config,
-            filePrefix=filePrefix,
+            config=self.config,
+            filePrefix=plotFilePrefix,
             componentName='Ocean',
             componentSubdirectory='ocean',
             galleryGroup='Meridional Overturning Streamfunction',
             groupLink='moc',
-            thumbnailDescription='Time Series',
+            thumbnailDescription='Profile Stats {}'.format(
+                _format_latitude_label(actualLat)),
             imageDescription=caption,
             imageCaption=caption)
+
+        plt.close(fig)
+
+    def _plot_depth_hovmoller(self, dsMOCTimeSeries, latitude, actualLat,
+                              source, filePrefix):
+        section, _ = _extract_moc_section_at_latitude(
+            dsMOCTimeSeries, latitude, method=self.latitudeExtractionMethod)
+
+        if self.profileHovmollerMovingAveragePoints > 1:
+            section = section.rolling(
+                Time=self.profileHovmollerMovingAveragePoints,
+                center=True).mean()
+
+        mainRunName = self.config.get('runs', 'mainRunName')
+        timeYears = _model_decimal_years(dsMOCTimeSeries)
+        depth = section.depth.values
+        sectionForPlot = section.transpose('depth', 'Time').values
+
+        fig = plt.figure(
+            figsize=(10, 5), dpi=self.config.getint('plot', 'dpi'))
+        ax = fig.add_subplot(111)
+
+        if self.profileHovmollerColorLimits is None:
+            finite = np.isfinite(sectionForPlot)
+            if np.any(finite):
+                colorLimit = np.nanpercentile(np.abs(sectionForPlot[finite]),
+                                              99.0)
+            else:
+                colorLimit = 1.0
+            vmin = -colorLimit
+            vmax = colorLimit
+        else:
+            vmin, vmax = self.profileHovmollerColorLimits
+
+        mesh = ax.pcolormesh(
+            timeYears, depth, sectionForPlot,
+            shading='auto', cmap=self.profileHovmollerColormap,
+            vmin=vmin, vmax=vmax)
+        ax.invert_yaxis()
+        ax.set_xlabel('Time [years]')
+        ax.set_ylabel('Depth [m]')
+        ax.set_title(
+            'Atlantic MOC depth-time evolution near {}\n{}'.format(
+                _format_latitude_label(actualLat), mainRunName))
+        colorbar = fig.colorbar(mesh, ax=ax)
+        colorbar.set_label('MOC [Sv]')
+
+        plotFilePrefix = '{}_depthHovmoller'.format(filePrefix)
+        outFileName = '{}/{}.png'.format(self.plotsDirectory, plotFilePrefix)
+        savefig(outFileName, self.config)
+
+        sourceLabel = _format_obs_source_label(source)
+        caption = ('Depth-time (Hovmoller) evolution of Atlantic MOC near {} '
+                   '({})'.format(_format_latitude_label(actualLat),
+                                sourceLabel))
+        write_image_xml(
+            config=self.config,
+            filePrefix=plotFilePrefix,
+            componentName='Ocean',
+            componentSubdirectory='ocean',
+            galleryGroup='Meridional Overturning Streamfunction',
+            groupLink='moc',
+            thumbnailDescription='Hovmoller {}'.format(
+                _format_latitude_label(actualLat)),
+            imageDescription=caption,
+            imageCaption=caption)
+
+        plt.close(fig)
 
     def _load_moc(self, config):
         """compute mean MOC streamfunction from analysis member"""
@@ -1627,6 +1987,109 @@ def _build_region_mask_dict(regionMaskFile, regionNames, mpasMeshName, logger):
     return dictRegion
 
 
+def _extract_moc_at_latitude(dsMOC, targetLatitude, method='nearest'):
+    section, actualLat = _extract_moc_section_at_latitude(
+        dsMOC, targetLatitude, method=method)
+    return section.max(dim='depth'), actualLat
+
+
+def _extract_moc_section_at_latitude(dsMOC, targetLatitude, method='nearest'):
+    lat = dsMOC.lat
+    moc = dsMOC.mocAtlantic
+
+    if method == 'linear' and lat.size > 1:
+        minLat = float(np.nanmin(lat.values))
+        maxLat = float(np.nanmax(lat.values))
+        if minLat <= targetLatitude <= maxLat:
+            section = moc.interp(lat=targetLatitude)
+            return section, float(targetLatitude)
+
+    index = int(np.argmin(np.abs(lat.values - targetLatitude)))
+    section = moc.isel(lat=index)
+    return section, float(lat.values[index])
+
+
+def _format_latitude_label(latitude):
+    hemisphere = 'N' if latitude >= 0.0 else 'S'
+    return '{:0.1f}{}'.format(abs(float(latitude)), hemisphere)
+
+
+def _latitude_to_tag(latitude):
+    hemisphere = 'N' if latitude >= 0.0 else 'S'
+    return '{:05.1f}{}'.format(abs(float(latitude)), hemisphere).replace(
+        '.', 'p')
+
+
+def _extract_southernmost_moc(dsMOC, logger):
+    sectionMax = dsMOC.mocAtlantic.max(dim='depth')
+    valid = np.any(np.isfinite(sectionMax.values), axis=0)
+
+    if not np.any(valid):
+        logger.warning('  Could not find a valid southern MOC section; '
+                       'falling back to nearest extraction at 34.5S.')
+        return _extract_moc_at_latitude(dsMOC, -34.5, method='nearest')
+
+    validIndices = np.where(valid)[0]
+    latValues = dsMOC.lat.values[validIndices]
+    southIndex = validIndices[np.argmin(latValues)]
+    return sectionMax.isel(lat=southIndex), float(dsMOC.lat.values[southIndex])
+
+
+def _get_obs_source_for_latitude(latitude):
+    if np.isclose(latitude, 59.0, atol=0.6):
+        return 'osnap'
+    if np.isclose(latitude, 26.5, atol=0.3):
+        return 'rapid'
+    if np.isclose(latitude, -34.5, atol=0.5):
+        return 'samba'
+    return None
+
+
+def _format_obs_source_label(source):
+    labels = {
+        'rapid': 'RAPID',
+        'osnap': 'OSNAP',
+        'samba': 'SAMBA'
+    }
+    return labels.get(source, source.upper())
+
+
+def _model_decimal_years(dsMOC):
+    return dsMOC.year.values + (dsMOC.month.values - 0.5) / 12.0
+
+
+def _shift_time_to_model_end(modelTime, obsTime):
+    if len(modelTime) == 0 or len(obsTime) == 0:
+        return obsTime
+    shift = np.nanmax(modelTime) - np.nanmax(obsTime)
+    return obsTime + shift
+
+
+def _decimal_year_to_days(decimalYears, calendar):
+    days = np.zeros(len(decimalYears))
+
+    # Observation years can be shifted to model-relative time, which may
+    # place early samples in year <= 0. Shift into a valid datetime range for
+    # conversion, then shift days back by the same offset.
+    minYear = int(np.floor(np.nanmin(decimalYears)))
+    yearOffset = 0
+    if minYear < 1:
+        yearOffset = 1 - minYear
+
+    dayOffset = 0.0
+    if yearOffset > 0:
+        dayOffset = date_to_days(year=1 + yearOffset, month=1, day=1,
+                                 calendar=calendar)
+
+    for index, value in enumerate(decimalYears):
+        year = int(np.floor(value)) + yearOffset
+        month = int(np.floor((value - np.floor(value)) * 12.0)) + 1
+        month = int(np.clip(month, 1, 12))
+        days[index] = date_to_days(year=year, month=month, day=15,
+                                   calendar=calendar) - dayOffset
+    return days
+
+
 def _compute_transport(maxEdgesInTransect, transectEdgeGlobalIDs,
                        transectEdgeMaskSigns, nz, dvEdge,
                        horizontalVel, layerThickness, cellsOnEdge):
@@ -1648,6 +2111,29 @@ def _compute_transport(maxEdgesInTransect, transectEdgeGlobalIDs,
             layerThicknessEdge[np.newaxis, :]
     transportZ = np.nansum(transportZEdge, axis=1)
     return transportZ
+
+
+def _build_fixed_moc_latitude_indices(latitudes):
+    latitudes = np.asarray(latitudes)
+    indices = {}
+    for varName, targetLat, _ in FIXED_MOC_LATITUDE_SERIES:
+        index = int(np.argmin(np.abs(latitudes - targetLat)))
+        indices[varName] = index
+    return indices
+
+
+def _compute_fixed_moc_series(moc, latitudes, fixedLatIndices):
+    moc = np.asarray(moc)
+    series = {}
+    for varName, _, _ in FIXED_MOC_LATITUDE_SERIES:
+        latIndex = fixedLatIndices[varName]
+        series[varName] = np.nanmax(moc[:, :, latIndex], axis=1)
+    return series
+
+
+def _has_fixed_moc_series(dsMOC):
+    return all(varName in dsMOC.data_vars
+               for varName, _, _ in FIXED_MOC_LATITUDE_SERIES)
 
 
 def _compute_moc(latBins, nz, latCell, regionCellMask, transportZ,

@@ -61,6 +61,23 @@ The following configuration options are available for this task::
   # corresponds to a 12-month moving average window)
   movingAveragePoints = 12
 
+  # Plot mean depth profile with +/- 1 standard deviation envelope near
+  # RAPID (26.5N), OSNAP (59N), and SAMBA (34.5S)
+  plotDepthProfileStats = True
+
+  # Optional smoothing (in time points) applied before profile mean/std
+  profileStatsMovingAveragePoints = 1
+
+  # Plot depth-time Hovmoller diagnostics near RAPID, OSNAP, and SAMBA
+  plotDepthHovmoller = False
+
+  # Optional smoothing (in time points) applied before Hovmoller diagnostics
+  profileHovmollerMovingAveragePoints = 1
+
+  # Colormap and optional [min, max] color limits for Hovmoller diagnostics
+  profileHovmollerColormap = RdYlBu_r
+  profileHovmollerColorLimits = None
+
   # Number of points over which to compute moving average (with respect to
   # latitude) for climatological MOC plots
   movingAveragePointsClimatological = 1
@@ -99,6 +116,14 @@ and (soon) ``IndoPacific``.  See :ref:`config_colormaps` for more details.
 The MOC time series is plotted with a 12-month moving average by default
 (taking out noise and the annual cycle).  For more details, see
 :ref:`config_moving_average`.
+
+In addition to the max-MOC time series, this task can produce a depth-profile
+summary at RAPID, OSNAP, and SAMBA latitudes with a mean line and a shaded
+``\pm 1\sigma`` envelope over time.  This is enabled by default with
+``plotDepthProfileStats = True``.
+
+An optional depth-time Hovmoller diagnostic can also be enabled with
+``plotDepthHovmoller = True`` to better expose temporal evolution at depth.
 
 The latitude-depth MOC plots can also optionally be smoothed in latitude with
 a moving average, e.g.::

@@ -48,6 +48,8 @@ from mpas_analysis.ocean.index_nino34 import IndexNino34
 from mpas_analysis.ocean.streamfunction_moc import StreamfunctionMOC
 from mpas_analysis.ocean.meridional_heat_transport import \
     MeridionalHeatTransport
+from mpas_analysis.ocean.regional_meridional_heat_transport import \
+    RegionalMeridionalHeatTransport
 from mpas_analysis.ocean.time_series_antarctic_melt import \
     TimeSeriesAntarcticMelt
 

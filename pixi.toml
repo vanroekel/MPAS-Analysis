@@ -33,6 +33,7 @@ tranche = ">=0.2.3"
 xarray = ">=0.14.1"
 
 [pypi-dependencies]
+amocatlas = ">=0.3.0"
 mpas-analysis = { path = ".", editable = true }
 
 [feature.dev.dependencies]

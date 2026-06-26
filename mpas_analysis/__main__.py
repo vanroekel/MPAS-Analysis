@@ -227,6 +227,8 @@ def build_analysis_list(config, controlConfig):
                                          controlConfig))
     analyses.append(ocean.MeridionalHeatTransport(
         config, oceanClimatologyTasks['avg'], controlConfig))
+    analyses.append(ocean.RegionalMeridionalHeatTransport(
+        config, controlConfig))
 
     analyses.append(ocean.StreamfunctionMOC(config,
                                             oceanClimatologyTasks['avg'],
@@ -761,10 +763,18 @@ def run_analysis(config, analyses):
                 print(message)
                 tasksWithErrors.append(taskTitle)
             else:
-                message = "Unexpected status from in task {}.  This may be " \
-                          "a bug.".format(taskTitle)
+                message = (
+                    "Unexpected status from in task {} (status={}, "
+                    "exitcode={}).  Child process may have exited "
+                    "abnormally (for example due to resource limits). "
+                    "See log file {} for partial output."
+                    .format(taskTitle, analysisTask._runStatus.value,
+                            analysisTask.exitcode, analysisTask._logFileName)
+                )
                 logger.error(message)
                 print(message)
+                analysisTask._runStatus.value = AnalysisTask.FAIL
+                tasksWithErrors.append(taskTitle)
         else:
             if analysisTask._runStatus.value == AnalysisTask.FAIL:
                 sys.exit(1)
@@ -941,6 +951,19 @@ def get_editable_install_dir(package_name):
         The directory the package is installed in if in editable mode, or None
     """
 
+    direct_url = Distribution.from_name(package_name).read_text('direct_url.json')
+    if direct_url is None:
+        return None
+
+    contents = json.loads(direct_url)
+    pkg_is_editable = contents.get("dir_info", {}).get("editable", False)
+    if pkg_is_editable and 'url' in contents:
+        url = contents['url']
+        if url.startswith('file://'):
+            return url[7:]
+    return None
+
+"""
     direct_url = Distribution.from_name(package_name).read_text(
         'direct_url.json')
     contents = json.loads(direct_url)
@@ -950,7 +973,7 @@ def get_editable_install_dir(package_name):
         if url.startswith('file://'):
             return url[7:]
     return None
-
+"""
 
 def is_mpas_analysis_git_base():
     """
